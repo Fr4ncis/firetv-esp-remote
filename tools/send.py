@@ -3,6 +3,7 @@
 
     tools/send.py HOME            one key
     tools/send.py DOWN DOWN SELECT
+    tools/send.py "TEXT Hello, world"
     tools/send.py "C 223 1500"    raw consumer usage, held 1.5 s
     tools/send.py --check         self-check of the serial protocol
 """
@@ -38,6 +39,9 @@ if __name__ == "__main__":
     fd = open_port()
     if args == ["--check"]:
         assert send(fd, "STATUS").startswith("OK connected="), "STATUS"
+        assert send(fd, "ADVERTISE") in ("OK advertising", "OK already connected"), "ADVERTISE"
+        assert send(fd, "TEXT") == "ERR no text", "empty TEXT"
+        assert send(fd, "TEXT caf\u00e9") == "ERR unsupported character", "non-ASCII TEXT"
         assert send(fd, "NOPE") == "ERR unknown command", "unknown command"
         assert send(fd, "C zz") == "ERR bad usage", "bad hex"
         assert send(fd, "K 100") == "ERR bad usage", "keyboard usage over 0xFF"

@@ -3,7 +3,9 @@
 //   UP | DOWN | SELECT | HOME ... [hold_ms]   press a named key
 //   K <hex usage> [hold_ms]                   raw keyboard usage (page 0x07)
 //   C <hex usage> [hold_ms]                   raw consumer usage (page 0x0C)
-//   STATUS                                    connection and bond count
+//   TEXT <text>                               type printable ASCII, US layout
+//   STATUS                                    connection, advertising and bond count
+//   ADVERTISE                                 start advertising again (no-op while connected)
 //   UNPAIR                                    forget every bonded host
 // Each line is answered with "OK ..." or "ERR ...".
 
@@ -62,9 +64,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
 };
 
-static void report(char page, uint16_t usage) {
+static void report(char page, uint16_t usage, uint8_t modifiers = 0) {
   if (page == 'K') {
-    uint8_t r[8] = {0, 0, (uint8_t)usage, 0, 0, 0, 0, 0};
+    uint8_t r[8] = {modifiers, 0, (uint8_t)usage, 0, 0, 0, 0, 0};
     keyboard->setValue(r, sizeof(r));
     keyboard->notify();
   } else {
@@ -86,16 +88,58 @@ static const char *press(char page, uint16_t usage, long holdMs) {
   return "OK";
 }
 
+// Keyboard usages 0x04 upwards in order, without and with Shift; \x01 marks a slot with no character.
+// shortcut: US layout only, add a table per layout if the Fire TV is ever set to another one
+static const char PLAIN[] = "abcdefghijklmnopqrstuvwxyz1234567890\x01\x01\x01\x01 -=[]\\\x01;'`,./";
+static const char SHIFTED[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\x01\x01\x01\x01\x01_+{}|\x01:\"~<>?";
+
+// Returns the usage for an ASCII character (0 if it has none) and whether it needs Shift.
+static uint8_t usageFor(char c, bool &shift) {
+  if (c < 0x20 || c > 0x7E) return 0;
+  const char *p = strchr(PLAIN, c);
+  shift = !p;
+  if (!p) p = strchr(SHIFTED, c);
+  return p ? 0x04 + (p - (shift ? SHIFTED : PLAIN)) : 0;
+}
+
+static const char *type(const char *text) {
+  if (!text || !*text) return "ERR no text";
+  if (!connected) return "ERR not connected";
+  bool shift;
+  for (const char *c = text; *c; c++)
+    if (!usageFor(*c, shift)) return "ERR unsupported character";
+  for (const char *c = text; *c; c++) {
+    uint8_t usage = usageFor(*c, shift);
+    report('K', usage, shift ? 0x02 : 0);  // 0x02: left Shift
+    delay(25);
+    report('K', 0);
+    delay(25);
+  }
+  return "OK";
+}
+
 static void handle(char *line) {
   char *cmd = strtok(line, " \t\r");
   if (!cmd) return;
   for (char *p = cmd; *p; p++) *p = toupper(*p);
+  if (!strcmp(cmd, "TEXT")) {
+    Serial.println(type(strtok(nullptr, "\r")));  // the rest of the line, spaces kept
+    return;
+  }
   char *a1 = strtok(nullptr, " \t\r");
   char *a2 = strtok(nullptr, " \t\r");
 
   if (!strcmp(cmd, "STATUS")) {
-    Serial.printf("OK connected=%d bonds=%d name=%s\n", connected,
-                  NimBLEDevice::getNumBonds(), DEVICE_NAME);
+    Serial.printf("OK connected=%d advertising=%d bonds=%d name=%s\n", connected,
+                  NimBLEDevice::getAdvertising()->isAdvertising(), NimBLEDevice::getNumBonds(),
+                  DEVICE_NAME);
+  } else if (!strcmp(cmd, "ADVERTISE")) {
+    if (connected) {
+      Serial.println("OK already connected");
+    } else {
+      NimBLEDevice::stopAdvertising();
+      Serial.println(NimBLEDevice::startAdvertising() ? "OK advertising" : "ERR advertising failed");
+    }
   } else if (!strcmp(cmd, "UNPAIR")) {
     NimBLEDevice::deleteAllBonds();
     for (uint16_t h : NimBLEDevice::getServer()->getPeerDevices())
@@ -146,7 +190,7 @@ void setup() {
 }
 
 void loop() {
-  static char line[64];
+  static char line[256];
   static size_t len = 0;
   while (Serial.available()) {
     char c = Serial.read();
