@@ -1,10 +1,11 @@
 #!/bin/sh
 # Builds mac/build/Fire TV Remote.app (needs the Xcode command line tools and PlatformIO).
 set -e
+VERSION=0.2.0  # raise before mac/release.sh
 cd "$(dirname "$0")"
 APP="build/Fire TV Remote.app"
 mkdir -p "$APP/Contents/MacOS"
-swiftc -O -parse-as-library Remote.swift -o "$APP/Contents/MacOS/FireTVRemote"
+swiftc -O -parse-as-library Remote.swift Update.swift -o "$APP/Contents/MacOS/FireTVRemote"
 # icon.png (1024 px, transparent corners) becomes the app's icon
 mkdir -p "$APP/Contents/Resources" build/icon.iconset
 for n in 16 32 128 256 512; do
@@ -32,7 +33,8 @@ ZIP=build/espflash-$V.zip
 [ -f $ZIP ] || curl -fsSL -o $ZIP https://github.com/esp-rs/espflash/releases/download/v$V/espflash-aarch64-apple-darwin.zip
 echo "$SHA  $ZIP" | shasum -a 256 -c - >/dev/null || { rm -f $ZIP; echo "espflash download is corrupt" >&2; exit 1; }
 unzip -qo $ZIP espflash -d "$APP/Contents/Resources"
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cp espflash-LICENSE.txt "$APP/Contents/Resources"
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -41,9 +43,11 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>FireTVRemote</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF
+codesign --force --sign - "$APP"
 echo "$APP"

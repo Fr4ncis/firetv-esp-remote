@@ -4,6 +4,7 @@
 //   FireTVRemote                  the app
 //   FireTVRemote --check          self-check against the plugged-in ESP32
 //   FireTVRemote --flash          install the bundled firmware on the plugged-in ESP32
+//   FireTVRemote --update         install the latest release of this app
 //   FireTVRemote --snapshot F.png render the remote to a PNG (no window needed)
 
 import SwiftUI
@@ -297,6 +298,7 @@ struct RemoteView: View {
 
 struct DevicesView: View {
     @EnvironmentObject var remote: Remote
+    @EnvironmentObject var updater: Updater
     @State private var renaming: Device?
     @State private var newName = ""
     @State private var forgetting: Device?
@@ -314,7 +316,7 @@ struct DevicesView: View {
                 Text(remote.fault.map { "Serial: \($0)" } ?? "ESP32 connected on USB").font(.caption)
                 Spacer(minLength: 0)
                 Button { installing = true } label: { Image(systemName: "square.and.arrow.down") }
-                    .buttonStyle(.plain).disabled(remote.flashing)
+                    .buttonStyle(.plain).disabled(remote.flashing || updater.busy)
                     .help("Install firmware on the ESP32").accessibilityLabel("Install firmware on the ESP32")
                 Button { remote.run("REBOOT") } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).help("Restart the ESP32").accessibilityLabel("Restart the ESP32")
@@ -393,6 +395,9 @@ struct DevicesView: View {
 }
 
 struct ContentView: View {
+    @EnvironmentObject var remote: Remote
+    @EnvironmentObject var updater: Updater
+
     var body: some View {
         HStack(spacing: 0) {
             RemoteView()
@@ -400,17 +405,37 @@ struct ContentView: View {
         }
         .background(Color.black)
         .preferredColorScheme(.dark)
+        .alert("Update available", isPresented: Binding(get: { updater.offer != nil }, set: { if !$0 { updater.offer = nil } }), presenting: updater.offer) { release in
+            Button("Install and Relaunch") {
+                if remote.flashing { updater.notice = "Wait for the firmware to finish installing, then check again." } else { updater.install(release) }
+            }
+            Button("Later", role: .cancel) {}
+        } message: { release in
+            Text("Version \(release.version) is available; you have \(Updater.version).")
+        }
+        .alert("Software update", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } }), presenting: updater.notice) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { Text($0) }
     }
 }
 
 struct RemoteApp: App {
     @StateObject private var remote = Remote()
+    @StateObject private var updater = Updater()
 
     var body: some Scene {
         WindowGroup("Fire TV Remote") {
-            ContentView().environmentObject(remote).onAppear { remote.start() }
+            ContentView().environmentObject(remote).environmentObject(updater).onAppear {
+                remote.start()
+                updater.check()
+            }
         }
         .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.check(manual: true) }.disabled(updater.busy)
+            }
+        }
     }
 }
 
@@ -433,18 +458,29 @@ enum Main {
             precondition(remote.transact("LIST").reply.hasPrefix("OK "), "LIST")
             precondition(Remote.devices(from: ["DEV aa:bb selected Living room TV", "# noise", "DEV cc:dd idle"])
                 == [Device(id: "aa:bb", state: "selected", name: "Living room TV"), Device(id: "cc:dd", state: "idle", name: "")], "device lines")
-            print("serial ok, key mapping ok, device list ok")
+            precondition(Updater.newer("0.10.0", than: "0.9.9") && !Updater.newer("0.2.0", than: "0.2.0") && !Updater.newer("0.1.9", than: "0.2.0"), "versions")
+            print("serial ok, key mapping ok, device list ok, versions ok")
         } else if args.contains("--flash") {
             let result = Remote().flash()
             print(result)
             exit(result.hasPrefix("OK") ? 0 : 1)
+        } else if args.contains("--update") {
+            Task.detached {
+                do {
+                    guard let release = try await Updater.latest() else { print("\(Updater.version) is the latest"); exit(0) }
+                    try await Updater.replaceApp(with: release)
+                    print("updated \(Updater.version) to \(release.version)")
+                    exit(0)
+                } catch { print("failed: \(error.localizedDescription)"); exit(1) }
+            }
+            dispatchMain()
         } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let remote = Remote()
             let list = remote.transact("LIST")
             remote.devices = Remote.devices(from: list.detail)
             remote.fault = list.reply.hasPrefix("OK ") ? nil : list.reply
             remote.slots = remote.fault == nil ? list.reply.dropFirst(3).components(separatedBy: " devices").first ?? "" : ""
-            let renderer = ImageRenderer(content: ContentView().environmentObject(remote))
+            let renderer = ImageRenderer(content: ContentView().environmentObject(remote).environmentObject(Updater()))
             renderer.scale = 2
             let png = renderer.nsImage?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
             try! png!.write(to: URL(fileURLWithPath: args[i + 1]))
