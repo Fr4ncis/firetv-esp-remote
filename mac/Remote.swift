@@ -110,7 +110,12 @@ final class Remote: ObservableObject {
                   !(window is NSPanel), !(window.firstResponder is NSText) else { return e }
             guard let command = Remote.command(for: e) else { return e }
             // A held key repeats faster than the board answers; skip repeats while one is in flight.
-            if !(e.isARepeat && self.pending > 0) { self.send(command) }
+            if !(e.isARepeat && self.pending > 0) {
+                self.send(command)
+                // Vega's search ignores Backspace and deletes backwards on Forward Delete, which does
+                // nothing at the end of the text on Fire OS; with the cursor mid-text both delete.
+                if command == "K 2A" { self.send("K 4C") }
+            }
             return nil
         }
     }
