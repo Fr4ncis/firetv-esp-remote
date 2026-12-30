@@ -32,6 +32,10 @@
 #endif
 static const uint16_t VENDOR_ID = 0x0171;  // Amazon, a Bluetooth SIG company id
 static const uint16_t PRODUCT_ID = 0x042f;
+// The vendor reported once connected: Amazon's Lab126, a USB id. Fire OS recognizes a remote by the
+// product id alone, but picks the key layout by both: the one for 0171:042f has no letters or
+// digits, and for 1949:042f it falls back to its generic one, which has them and the remote's keys.
+static const uint16_t HID_VENDOR_ID = 0x1949;
 static const uint16_t VERSION = 0x007c;
 
 static const uint8_t REPORT_MAP[] = {
@@ -379,12 +383,17 @@ static void handle(char *line) {
       Serial.println("ERR not a paired address");
       return;
     }
+    // Fire OS shares a privacy key, and such a pairing cannot be erased while advertising.
+    NimBLEDevice::getAdvertising()->stop();
+    needAdvertise = true;
+    if (!NimBLEDevice::deleteBond(addr)) {  // also ends its link
+      Serial.println("ERR could not forget it, try again");
+      return;
+    }
     if (addr == target) {
       setTarget(NimBLEAddress());
       findTarget();
-      needAdvertise = true;  // which now stops advertising
     }
-    NimBLEDevice::deleteBond(addr);  // also ends its link
     prefs.remove(nameKey(addr).c_str());
     Serial.println("OK");
   } else if (!strcmp(cmd, "UNPAIR")) {
@@ -424,7 +433,7 @@ void setup() {
   keyboard = hid->getInputReport(1);
   consumer = hid->getInputReport(2);
   hid->setManufacturer("Amazon");
-  hid->setPnp(0x01, VENDOR_ID, PRODUCT_ID, VERSION);  // 0x01: id assigned by the Bluetooth SIG
+  hid->setPnp(0x02, HID_VENDOR_ID, PRODUCT_ID, VERSION);  // 0x02: id assigned by the USB forum
   hid->setHidInfo(0x00, 0x01);
   hid->setReportMap((uint8_t *)REPORT_MAP, sizeof(REPORT_MAP));
   hid->setBatteryLevel(100);
