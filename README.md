@@ -15,7 +15,7 @@ Nothing is installed on the Fire TV. It works with both Fire OS and Vega OS devi
 You need a Mac with Apple silicon (macOS 13 or later) and an ESP32-S3 board with at least 4 MB of
 flash, connected through its native USB port.
 
-1. [Download the app](https://firetv-esp-remote-releases.s3.eu-west-1.amazonaws.com/v0.2.1/FireTVRemote-macos-arm64.zip),
+1. [Download the app](https://github.com/Fr4ncis/firetv-esp-remote/releases/latest/download/FireTVRemote-macos-arm64.zip),
    unzip it and move it to Applications. It is not notarised, so macOS may block the first launch:
    allow it in System Settings → Privacy & Security.
 2. Plug in the ESP32-S3 and click the download arrow at the top right to install the firmware. If
@@ -55,8 +55,9 @@ pio run -t upload        # the firmware alone, straight to the board
 tools/send.py --check    # self-check against the plugged-in board
 ```
 
-To release, raise `VERSION` in `mac/build.sh` and run `mac/release.sh`. It needs access to the S3
-bucket, and the signing key `firetv-remote-release-key` in the Mac's Keychain.
+To release, raise `VERSION` in `mac/build.sh` and run `mac/release.sh`. It publishes to
+the S3 bucket that the app updates from, and to GitHub Releases. It needs access to both, and the
+signing key `firetv-remote-release-key` in the Mac's Keychain.
 
 ## Limits
 
@@ -64,4 +65,8 @@ bucket, and the signing key `firetv-remote-release-key` in the Mac's Keychain.
 - Only one ESP32 at a time: the app uses the first USB serial device it finds.
 - To pair a Fire TV that is still in the list, forget it first.
 
-[MIT licensed](LICENSE). Not affiliated with Amazon. The app bundles [espflash](https://github.com/esp-rs/espflash) (MIT).
+[MIT licensed](LICENSE). Not affiliated with Amazon. The app bundles
+[espflash](https://github.com/esp-rs/espflash) (MIT), and its firmware is built with
+[NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) (Apache 2.0) and the
+[Arduino core for the ESP32](https://github.com/espressif/arduino-esp32) (LGPL 2.1); see
+[mac/licenses](mac/licenses).

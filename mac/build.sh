@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds mac/build/Fire TV ESP Remote.app (needs the Xcode command line tools and PlatformIO).
 set -e
-VERSION=0.2.1  # raise before mac/release.sh
+VERSION=0.2.2  # raise before mac/release.sh
 cd "$(dirname "$0")"
 APP="build/Fire TV ESP Remote.app"
 mkdir -p "$APP/Contents/MacOS"
@@ -33,7 +33,11 @@ ZIP=build/espflash-$V.zip
 [ -f $ZIP ] || curl -fsSL -o $ZIP https://github.com/esp-rs/espflash/releases/download/v$V/espflash-aarch64-apple-darwin.zip
 echo "$SHA  $ZIP" | shasum -a 256 -c - >/dev/null || { rm -f $ZIP; echo "espflash download is corrupt" >&2; exit 1; }
 unzip -qo $ZIP espflash -d "$APP/Contents/Resources"
-cp espflash-LICENSE.txt "$APP/Contents/Resources"
+# macOS shows Credits.rtf in the About window
+cp Credits.rtf "$APP/Contents/Resources"
+rm -rf "$APP/Contents/Resources/licenses" "$APP/Contents/Resources/espflash-LICENSE.txt"
+cp -R licenses "$APP/Contents/Resources"
+cp ../LICENSE "$APP/Contents/Resources/licenses/Fire-TV-ESP-Remote-MIT.txt"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -45,6 +49,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 Francesco Mattia</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
