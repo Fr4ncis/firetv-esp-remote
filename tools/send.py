@@ -7,10 +7,12 @@
     tools/send.py "C 223 1500"    raw consumer usage, held 1.5 s
     tools/send.py LIST PAIR       paired Fire TVs; accept a new one
     tools/send.py "USE 28:84:85:aa:bb:cc"
+    tools/send.py "USE NONE"      select no Fire TV
     tools/send.py --check         self-check of the serial protocol
 """
 import glob
 import os
+import re
 import select
 import sys
 import termios
@@ -30,11 +32,12 @@ def send(fd, line, timeout=20):
     os.write(fd, line.encode() + b"\n")
     reply = b""
     # A command may print detail lines (LIST prints one per device) before its OK/ERR line.
-    while not reply.endswith(b"\n") or not reply.splitlines()[-1].startswith((b"OK", b"ERR")):
+    # Firmware log lines ("# ...") may follow that one in the same read.
+    while not (end := re.search(rb"^(OK|ERR).*\n", reply, re.M)):
         if not select.select([fd], [], [], timeout)[0]:
             return "ERR no reply"
         reply += os.read(fd, 256)
-    return reply.decode(errors="replace").strip()
+    return reply[:end.end()].decode(errors="replace").strip()
 
 
 if __name__ == "__main__":
@@ -47,6 +50,17 @@ if __name__ == "__main__":
         assert last("LIST").startswith("OK "), "LIST"
         for command in ("USE", "USE 00:11:22:33:44:55", "FORGET nope", "NAME 00:11:22:33:44:55 x"):
             assert last(command) == "ERR not a paired address", command
+        target = last("STATUS").split("target=")[1].split()[0]
+        try:
+            assert last("PAIR").startswith("OK pairing"), "PAIR"
+            states = [l.split()[2] for l in send(fd, "LIST").splitlines() if l.startswith("DEV ")]
+            assert set(states) <= {"idle"}, "all idle while pairing"
+            assert last("USE NONE") == "OK", "USE NONE"
+            status = last("STATUS")
+            assert " advertising=0 " in status and " target=none " in status, "nothing selected"
+            assert last("HOME") == "ERR not connected", "key with nothing selected"
+        finally:
+            assert last("USE " + target) == "OK", "reselect"
         assert last("TEXT") == "ERR no text", "empty TEXT"
         assert last("TEXT caf\u00e9") == "ERR unsupported character", "non-ASCII TEXT"
         assert last("NOPE") == "ERR unknown command", "unknown command"

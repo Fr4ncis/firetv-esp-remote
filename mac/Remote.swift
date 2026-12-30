@@ -21,6 +21,7 @@ final class Remote: ObservableObject {
     @Published var slots = ""  // "3 of 20"
     @Published var fault: String? = "checking…"  // why the ESP32 is not answering on USB; nil while it is
     private var refreshing = false  // main thread only
+    private var lastUse = Date.distantPast
     private var fd: Int32 = -1
     private let queue = DispatchQueue(label: "serial")
     private(set) var pending = 0  // main thread only
@@ -42,10 +43,13 @@ final class Remote: ObservableObject {
         refresh()
     }
 
-    /// Switches to a Fire TV, showing it as connecting at once; the board restarts and answers a moment later.
-    func use(_ device: Device) {
-        devices = devices.map { Device(id: $0.id, state: $0.id == device.id ? "selected" : "idle", name: $0.name) }
-        run("USE \(device.id)")
+    /// Switches to a Fire TV, showing it as connecting at once, or stops connecting to one that still is.
+    func toggle(_ device: Device) {
+        let stop = device.state == "selected"
+        if stop && Date().timeIntervalSince(lastUse) < 0.6 { return }  // the second half of a double-click
+        if !stop { lastUse = Date() }
+        devices = devices.map { Device(id: $0.id, state: $0.id == device.id && !stop ? "selected" : "idle", name: $0.name) }
+        run(stop ? "USE NONE" : "USE \(device.id)")
     }
 
     func refresh() {
@@ -269,7 +273,7 @@ struct DevicesView: View {
             }
             .buttonStyle(.plain)
             .disabled(remote.pairing)
-            Text("Pairing lasts 60 s and disconnects the current Fire TV meanwhile. Click a Fire TV to switch to it.")
+            Text("Pairing lasts 60 s and pauses the current Fire TV meanwhile. Click a Fire TV to switch to it, or to stop while it connects.")
                 .font(.system(size: 10))
                 .foregroundStyle(Color(white: 0.6))
                 .fixedSize(horizontal: false, vertical: true)
@@ -293,7 +297,7 @@ struct DevicesView: View {
 
     private func row(_ device: Device) -> some View {
         HStack(spacing: 8) {
-            Button { remote.use(device) } label: {
+            Button { remote.toggle(device) } label: {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(device.state == "connected" ? Color.green : device.state == "selected" ? Color.orange : Color.gray)
@@ -307,8 +311,8 @@ struct DevicesView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(device.id), \(device.state)")
-            .accessibilityLabel("\(device.title), \(device.state)")
+            .help(device.state == "selected" ? "Stop connecting" : "\(device.id), \(device.state)")
+            .accessibilityLabel(device.state == "selected" ? "\(device.title), connecting, stop" : "\(device.title), \(device.state)")
             Button { newName = device.name; renaming = device } label: { Image(systemName: "pencil") }
                 .buttonStyle(.plain).help("Rename").accessibilityLabel("Rename \(device.title)")
             Button { forgetting = device } label: { Image(systemName: "trash") }
