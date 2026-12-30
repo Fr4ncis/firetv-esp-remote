@@ -84,8 +84,8 @@ struct UpdateError: LocalizedError {
         try zip.write(to: archive)
         let ditto = try Process.run(URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-x", "-k", archive.path, dir.path])
         ditto.waitUntilExit()
-        let new = dir.appendingPathComponent("Fire TV Remote.app")
-        guard ditto.terminationStatus == 0, files.isExecutableFile(atPath: new.path + "/Contents/MacOS/FireTVRemote") else {
+        let unpacked = try files.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        guard ditto.terminationStatus == 0, let new = unpacked.first(where: { $0.pathExtension == "app" }), files.isExecutableFile(atPath: new.path + "/Contents/MacOS/FireTVRemote") else {
             throw UpdateError("the download holds no app")
         }
         _ = try files.replaceItemAt(app, withItemAt: new)

@@ -1,5 +1,5 @@
 <p align="center"><img src="mac/icon.png" width="160" alt=""></p>
-<h1 align="center">Fire TV Remote</h1>
+<h1 align="center">Fire TV ESP Remote</h1>
 <p align="center">Control a Fire TV from your Mac's screen and keyboard, through an ESP32-S3 that acts as its Bluetooth remote.</p>
 <p align="center"><img src="docs/app.png" width="494" alt="The app: an on-screen remote beside the list of paired Fire TVs"></p>
 
@@ -15,7 +15,7 @@ Nothing is installed on the Fire TV. It works with both Fire OS and Vega OS devi
 You need a Mac with Apple silicon (macOS 13 or later) and an ESP32-S3 board with at least 4 MB of
 flash, connected through its native USB port.
 
-1. [Download the app](https://firetv-esp-remote-releases.s3.eu-west-1.amazonaws.com/v0.2.0/FireTVRemote-macos-arm64.zip),
+1. [Download the app](https://firetv-esp-remote-releases.s3.eu-west-1.amazonaws.com/v0.2.1/FireTVRemote-macos-arm64.zip),
    unzip it and move it to Applications. It is not notarised, so macOS may block the first launch:
    allow it in System Settings → Privacy & Security.
 2. Plug in the ESP32-S3 and click the download arrow at the top right to install the firmware. If

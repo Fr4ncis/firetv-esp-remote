@@ -1,4 +1,4 @@
-// Fire TV Remote: an on-screen remote that sends key names to the ESP32 over USB serial,
+// Fire TV ESP Remote: an on-screen remote that sends key names to the ESP32 over USB serial,
 // and manages which of the paired Fire TVs the ESP32 talks to.
 //
 //   FireTVRemote                  the app
@@ -424,7 +424,7 @@ struct RemoteApp: App {
     @StateObject private var updater = Updater()
 
     var body: some Scene {
-        WindowGroup("Fire TV Remote") {
+        WindowGroup("Fire TV ESP Remote") {
             ContentView().environmentObject(remote).environmentObject(updater).onAppear {
                 remote.start()
                 updater.check()

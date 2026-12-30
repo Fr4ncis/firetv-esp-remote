@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds mac/build/Fire TV Remote.app (needs the Xcode command line tools and PlatformIO).
+# Builds mac/build/Fire TV ESP Remote.app (needs the Xcode command line tools and PlatformIO).
 set -e
-VERSION=0.2.0  # raise before mac/release.sh
+VERSION=0.2.1  # raise before mac/release.sh
 cd "$(dirname "$0")"
-APP="build/Fire TV Remote.app"
+APP="build/Fire TV ESP Remote.app"
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O -parse-as-library Remote.swift Update.swift -o "$APP/Contents/MacOS/FireTVRemote"
 # icon.png (1024 px, transparent corners) becomes the app's icon
@@ -38,7 +38,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Fire TV Remote</string>
+  <key>CFBundleName</key><string>Fire TV ESP Remote</string>
   <key>CFBundleIdentifier</key><string>net.fr4ncis.firetv-esp-remote</string>
   <key>CFBundleExecutable</key><string>FireTVRemote</string>
   <key>CFBundleIconFile</key><string>icon</string>

@@ -9,13 +9,13 @@ BUCKET=firetv-esp-remote-releases
 BASE="${BASE_URL:-https://$BUCKET.s3.eu-west-1.amazonaws.com}"
 NAME=FireTVRemote-macos-arm64.zip
 sh build.sh
-VERSION=$(plutil -extract CFBundleShortVersionString raw "build/Fire TV Remote.app/Contents/Info.plist")
+VERSION=$(plutil -extract CFBundleShortVersionString raw "build/Fire TV ESP Remote.app/Contents/Info.plist")
 if [ "${DRY_RUN:-0}" != 1 ] && [ -n "$(aws s3api list-objects-v2 --bucket $BUCKET --prefix "v$VERSION/" --query 'Contents[].Key' --output text | grep -v None)" ]; then
   echo "v$VERSION is already released; raise VERSION in build.sh" >&2
   exit 1
 fi
 rm -f build/$NAME
-ditto -c -k --keepParent "build/Fire TV Remote.app" build/$NAME
+ditto -c -k --keepParent "build/Fire TV ESP Remote.app" build/$NAME
 SHA=$(shasum -a 256 build/$NAME | cut -d' ' -f1)
 URL="$BASE/v$VERSION/$NAME"
 KEY=$(security find-generic-password -s firetv-remote-release-key -w)
