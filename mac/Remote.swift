@@ -3,6 +3,7 @@
 //
 //   FireTVRemote                  the app
 //   FireTVRemote --check          self-check against the plugged-in ESP32
+//   FireTVRemote --flash          install the bundled firmware on the plugged-in ESP32
 //   FireTVRemote --snapshot F.png render the remote to a PNG (no window needed)
 
 import SwiftUI
@@ -20,6 +21,7 @@ final class Remote: ObservableObject {
     @Published var pairing = false
     @Published var slots = ""  // "3 of 20"
     @Published var fault: String? = "checking…"  // why the ESP32 is not answering on USB; nil while it is
+    @Published var flashing = false  // keys and refreshes are dropped meanwhile
     private var refreshing = false  // main thread only
     private var lastUse = Date.distantPast
     private var fd: Int32 = -1
@@ -27,6 +29,7 @@ final class Remote: ObservableObject {
     private(set) var pending = 0  // main thread only
 
     func send(_ key: String) {
+        guard !flashing else { return }
         pending += 1
         queue.async {
             let reply = self.exchange(key)
@@ -53,7 +56,7 @@ final class Remote: ObservableObject {
     }
 
     func refresh() {
-        guard !refreshing else { return }
+        guard !refreshing, !flashing else { return }
         refreshing = true
         queue.async {
             let list = self.transact("LIST")
@@ -66,6 +69,50 @@ final class Remote: ObservableObject {
                 self.slots = ok ? list.reply.dropFirst(3).components(separatedBy: " devices").first ?? "" : ""
             }
         }
+    }
+
+    func installFirmware() {
+        guard !flashing else { return }
+        flashing = true
+        fault = "installing firmware…"
+        queue.async {
+            let result = self.flash()
+            DispatchQueue.main.async {
+                self.flashing = false
+                self.status = "Firmware: \(result)"
+                self.refresh()
+            }
+        }
+    }
+
+    /// Writes the bundled firmware with the bundled espflash, leaving the pairings (0x9000 to 0xDFFF) alone.
+    func flash() -> String {
+        guard let port = Remote.port() else { return "no ESP32 on USB" }
+        guard let resources = Bundle.main.resourceURL else { return "not in the app" }
+        if fd >= 0 { _ = drop("") }
+        for (address, file) in [("0x0", "boot.bin"), ("0xe000", "app.bin")] {
+            let tool = Process()
+            let output = Pipe()
+            tool.executableURL = resources.appendingPathComponent("espflash")
+            tool.arguments = ["write-bin", "--chip", "esp32s3", "--port", port, "--non-interactive", "--skip-update-check",
+                              address, resources.appendingPathComponent(file).path]
+            tool.standardInput = FileHandle.nullDevice
+            tool.standardOutput = output
+            tool.standardError = output
+            do { try tool.run() } catch { return "espflash did not start" }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 120) { if tool.isRunning { tool.terminate() } }
+            let log = output.fileHandleForReading.readDataToEndOfFile()
+            tool.waitUntilExit()
+            guard tool.terminationStatus == 0 else {
+                FileHandle.standardError.write(log)
+                return "failed, replug holding BOOT and retry"
+            }
+        }
+        for _ in 0..<10 {  // the port vanishes for a moment while the board restarts
+            Thread.sleep(forTimeInterval: 1)
+            if exchange("STATUS").hasPrefix("OK connected=") { return "OK installed" }
+        }
+        return "installed, now replug the ESP32"
     }
 
     /// Parses LIST's "DEV <address> <state> <name>" lines; anything else is skipped.
@@ -131,7 +178,8 @@ final class Remote: ObservableObject {
         var detail = [String]()
         var bytes = [UInt8]()
         var byte: UInt8 = 0
-        while read(fd, &byte, 1) == 1 {
+        let deadline = Date() + 5  // a board without firmware prints boot errors without end
+        while Date() < deadline, read(fd, &byte, 1) == 1 {
             guard byte == 10 else { bytes.append(byte); continue }
             let text = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if text.hasPrefix("OK") || text.hasPrefix("ERR") { return (detail, text) }
@@ -143,17 +191,22 @@ final class Remote: ObservableObject {
 
     // Closing on any failure makes the next press reopen the port, which covers a replug.
     private func drop(_ why: String) -> String {
+        tcflush(fd, TCIOFLUSH)
         close(fd)
         fd = -1
         return why
     }
 
-    private func openPort() -> Bool {
-        if fd >= 0 { return true }
+    private static func port() -> String? {
         // shortcut: takes the first usbmodem port, set REMOTE_PORT if another USB serial device is plugged in
         let found = (try? FileManager.default.contentsOfDirectory(atPath: "/dev"))?
             .filter { $0.hasPrefix("cu.usbmodem") }.sorted().first.map { "/dev/" + $0 }
-        guard let port = ProcessInfo.processInfo.environment["REMOTE_PORT"] ?? found else { return false }
+        return ProcessInfo.processInfo.environment["REMOTE_PORT"] ?? found
+    }
+
+    private func openPort() -> Bool {
+        if fd >= 0 { return true }
+        guard let port = Remote.port() else { return false }
         fd = open(port, O_RDWR | O_NOCTTY)
         guard fd >= 0 else { return false }
         var t = termios()
@@ -247,6 +300,7 @@ struct DevicesView: View {
     @State private var renaming: Device?
     @State private var newName = ""
     @State private var forgetting: Device?
+    @State private var installing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -259,6 +313,9 @@ struct DevicesView: View {
                 Circle().fill(remote.fault == nil ? Color.green : Color.red).frame(width: 8, height: 8)
                 Text(remote.fault.map { "Serial: \($0)" } ?? "ESP32 connected on USB").font(.caption)
                 Spacer(minLength: 0)
+                Button { installing = true } label: { Image(systemName: "square.and.arrow.down") }
+                    .buttonStyle(.plain).disabled(remote.flashing)
+                    .help("Install firmware on the ESP32").accessibilityLabel("Install firmware on the ESP32")
                 Button { remote.run("REBOOT") } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).help("Restart the ESP32").accessibilityLabel("Restart the ESP32")
             }
@@ -287,6 +344,12 @@ struct DevicesView: View {
         .padding(16)
         .frame(width: 250)
         .frame(maxHeight: .infinity, alignment: .top)
+        .alert("Install the firmware on the ESP32?", isPresented: $installing) {
+            Button("Install") { remote.installFirmware() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This replaces whatever the ESP32-S3 on USB is running. Paired Fire TVs are kept. Leave it plugged in until it finishes.")
+        }
         .alert("Rename Fire TV", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { device in
             TextField("Name", text: $newName)
             Button("Rename") { remote.run("NAME \(device.id) \(newName)") }
@@ -371,6 +434,10 @@ enum Main {
             precondition(Remote.devices(from: ["DEV aa:bb selected Living room TV", "# noise", "DEV cc:dd idle"])
                 == [Device(id: "aa:bb", state: "selected", name: "Living room TV"), Device(id: "cc:dd", state: "idle", name: "")], "device lines")
             print("serial ok, key mapping ok, device list ok")
+        } else if args.contains("--flash") {
+            let result = Remote().flash()
+            print(result)
+            exit(result.hasPrefix("OK") ? 0 : 1)
         } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let remote = Remote()
             let list = remote.transact("LIST")

@@ -16,6 +16,7 @@ import re
 import select
 import sys
 import termios
+import time
 import tty
 
 
@@ -31,12 +32,15 @@ def open_port():
 def send(fd, line, timeout=20):
     os.write(fd, line.encode() + b"\n")
     reply = b""
+    deadline = time.monotonic() + timeout  # a board without firmware prints boot errors without end
     # A command may print detail lines (LIST prints one per device) before its OK/ERR line.
     # Firmware log lines ("# ...") may follow that one in the same read.
     while not (end := re.search(rb"^(OK|ERR).*\n", reply, re.M)):
-        if not select.select([fd], [], [], timeout)[0]:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
             return "ERR no reply"
         reply += os.read(fd, 256)
+        if time.monotonic() > deadline:
+            return "ERR no reply"
     return reply[:end.end()].decode(errors="replace").strip()
 
 
