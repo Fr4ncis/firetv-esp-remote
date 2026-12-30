@@ -1,4 +1,5 @@
-// Fire TV Remote: an on-screen remote that sends key names to the ESP32 over USB serial.
+// Fire TV Remote: an on-screen remote that sends key names to the ESP32 over USB serial,
+// and manages which of the paired Fire TVs the ESP32 talks to.
 //
 //   FireTVRemote                  the app
 //   FireTVRemote --check          self-check against the plugged-in ESP32
@@ -6,8 +7,20 @@
 
 import SwiftUI
 
+struct Device: Identifiable, Equatable {
+    let id: String  // Bluetooth address
+    let state: String  // connected, selected or idle
+    let name: String
+    var title: String { name.isEmpty ? id : name }
+}
+
 final class Remote: ObservableObject {
     @Published var status = "Ready"
+    @Published var devices: [Device] = []
+    @Published var pairing = false
+    @Published var slots = ""  // "3 of 20"
+    @Published var fault: String? = "checking…"  // why the ESP32 is not answering on USB; nil while it is
+    private var refreshing = false  // main thread only
     private var fd: Int32 = -1
     private let queue = DispatchQueue(label: "serial")
     private(set) var pending = 0  // main thread only
@@ -20,6 +33,43 @@ final class Remote: ObservableObject {
                 self.pending -= 1
                 self.status = "\(key): \(reply)"
             }
+        }
+    }
+
+    /// Sends a pairing or selection command, then reloads the device list.
+    func run(_ command: String) {
+        send(command)
+        refresh()
+    }
+
+    /// Switches to a Fire TV, showing it as connecting at once; the board restarts and answers a moment later.
+    func use(_ device: Device) {
+        devices = devices.map { Device(id: $0.id, state: $0.id == device.id ? "selected" : "idle", name: $0.name) }
+        run("USE \(device.id)")
+    }
+
+    func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        queue.async {
+            let list = self.transact("LIST")
+            DispatchQueue.main.async {
+                self.refreshing = false
+                let ok = list.reply.hasPrefix("OK ")
+                self.fault = ok ? nil : list.reply
+                if ok { self.devices = Remote.devices(from: list.detail) }  // keep the list through a board restart
+                self.pairing = list.reply.hasSuffix("pairing=1")
+                self.slots = ok ? list.reply.dropFirst(3).components(separatedBy: " devices").first ?? "" : ""
+            }
+        }
+    }
+
+    /// Parses LIST's "DEV <address> <state> <name>" lines; anything else is skipped.
+    static func devices(from detail: [String]) -> [Device] {
+        detail.compactMap { line in
+            let part = line.split(separator: " ", maxSplits: 3).map(String.init)
+            guard part.count >= 3, part[0] == "DEV" else { return nil }
+            return Device(id: part[1], state: part[2], name: part.count > 3 ? part[3] : "")
         }
     }
 
@@ -46,8 +96,14 @@ final class Remote: ObservableObject {
         }
     }
 
-    func watchKeyboard() {
+    /// Starts forwarding the keyboard and keeping the device list current.
+    func start() {
+        refresh()
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in self.refresh() }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            // Alerts and the rename field keep their own keys.
+            guard let window = e.window, window.sheetParent == nil, window.attachedSheet == nil,
+                  !(window is NSPanel), !(window.firstResponder is NSText) else { return e }
             guard let command = Remote.command(for: e) else { return e }
             // A held key repeats faster than the board answers; skip repeats while one is in flight.
             if !(e.isARepeat && self.pending > 0) { self.send(command) }
@@ -55,18 +111,25 @@ final class Remote: ObservableObject {
         }
     }
 
-    /// Writes one command line and returns the firmware's reply line.
-    func exchange(_ line: String) -> String {
-        guard openPort() else { return "no ESP32 on USB" }
+    /// Writes one command line and returns the firmware's closing OK/ERR line.
+    func exchange(_ line: String) -> String { transact(line).reply }
+
+    /// As `exchange`, plus the detail lines printed before the closing line (LIST's devices).
+    func transact(_ line: String) -> (detail: [String], reply: String) {
+        guard openPort() else { return ([], "no ESP32 on USB") }
         let out = Array((line + "\n").utf8)
-        guard write(fd, out, out.count) == out.count else { return drop("write failed") }
-        var reply = [UInt8]()
+        guard write(fd, out, out.count) == out.count else { return ([], drop("write failed")) }
+        var detail = [String]()
+        var bytes = [UInt8]()
         var byte: UInt8 = 0
         while read(fd, &byte, 1) == 1 {
-            if byte == 10 { return String(decoding: reply, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
-            reply.append(byte)
+            guard byte == 10 else { bytes.append(byte); continue }
+            let text = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix("OK") || text.hasPrefix("ERR") { return (detail, text) }
+            detail.append(text)
+            bytes = []
         }
-        return drop("no reply")
+        return ([], drop("no reply"))
     }
 
     // Closing on any failure makes the next press reopen the port, which covers a replug.
@@ -156,9 +219,10 @@ struct RemoteView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(remote.status.contains(": OK") || remote.status == "Ready" ? Color.gray : Color.orange)
                 .lineLimit(1)
-            Text("Type to send text · ⏎ select · esc back\n⌃H home · ⌃M menu · ⌃P play · ⌃[ ⌃] seek\n⌃- ⌃= volume · ⌃0 mute")
+            Text("Type to send text · ⏎ select · esc back\n⌃H home · ⌃M menu · ⌃P play\n⌃[ ⌃] seek · ⌃- ⌃= volume · ⌃0 mute")
                 .font(.system(size: 9))
                 .multilineTextAlignment(.center)
+                .fixedSize()
                 .foregroundStyle(Color(white: 0.45))
         }
         .padding(24)
@@ -169,12 +233,110 @@ struct RemoteView: View {
     }
 }
 
+struct DevicesView: View {
+    @EnvironmentObject var remote: Remote
+    @State private var renaming: Device?
+    @State private var newName = ""
+    @State private var forgetting: Device?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Fire TVs").font(.headline)
+                Spacer()
+                Text(remote.slots).font(.caption).foregroundStyle(Color(white: 0.6))
+            }
+            HStack(spacing: 6) {
+                Circle().fill(remote.fault == nil ? Color.green : Color.red).frame(width: 8, height: 8)
+                Text(remote.fault.map { "Serial: \($0)" } ?? "ESP32 connected on USB").font(.caption)
+                Spacer(minLength: 0)
+                Button { remote.run("REBOOT") } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.plain).help("Restart the ESP32").accessibilityLabel("Restart the ESP32")
+            }
+            if remote.devices.isEmpty {
+                Text("None paired yet.").font(.caption).foregroundStyle(Color(white: 0.6))
+            }
+            VStack(spacing: 3) {
+                ForEach(remote.devices) { device in row(device) }
+            }
+            Spacer(minLength: 0)
+            Button { remote.run("PAIR") } label: {
+                Text(remote.pairing ? "Waiting for a Fire TV…" : "Pair a new Fire TV")
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: remote.pairing ? 0.16 : 0.28)))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(remote.pairing)
+            Text("Pairing lasts 60 s and disconnects the current Fire TV meanwhile. Click a Fire TV to switch to it.")
+                .font(.system(size: 10))
+                .foregroundStyle(Color(white: 0.6))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .frame(width: 250)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .alert("Rename Fire TV", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { device in
+            TextField("Name", text: $newName)
+            Button("Rename") { remote.run("NAME \(device.id) \(newName)") }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Forget this Fire TV?", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }), presenting: forgetting) { device in
+            Button("Forget", role: .destructive) { remote.run("FORGET \(device.id)") }
+            Button("Cancel", role: .cancel) {}
+        } message: { device in
+            Text("\(device.title) will have to be paired again before the remote can control it.")
+        }
+    }
+
+    private func row(_ device: Device) -> some View {
+        HStack(spacing: 8) {
+            Button { remote.use(device) } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(device.state == "connected" ? Color.green : device.state == "selected" ? Color.orange : Color.gray)
+                        .frame(width: 8, height: 8)
+                    Text(device.title).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    if device.state == "selected" {
+                        ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 12, height: 12)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("\(device.id), \(device.state)")
+            .accessibilityLabel("\(device.title), \(device.state)")
+            Button { newName = device.name; renaming = device } label: { Image(systemName: "pencil") }
+                .buttonStyle(.plain).help("Rename").accessibilityLabel("Rename \(device.title)")
+            Button { forgetting = device } label: { Image(systemName: "trash") }
+                .buttonStyle(.plain).help("Forget").accessibilityLabel("Forget \(device.title)")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 26)
+        .background(RoundedRectangle(cornerRadius: 6).fill(device.state == "idle" ? Color.clear : Color(white: 0.22)))
+    }
+}
+
+struct ContentView: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            RemoteView()
+            DevicesView()
+        }
+        .background(Color.black)
+        .preferredColorScheme(.dark)
+    }
+}
+
 struct RemoteApp: App {
     @StateObject private var remote = Remote()
 
     var body: some Scene {
         WindowGroup("Fire TV Remote") {
-            RemoteView().environmentObject(remote).onAppear { remote.watchKeyboard() }
+            ContentView().environmentObject(remote).onAppear { remote.start() }
         }
         .windowResizability(.contentSize)
     }
@@ -196,9 +358,17 @@ enum Main {
             precondition(key(126, "\u{F700}") == "UP" && key(36, "\r") == "SELECT" && key(51, "\u{7F}") == "K 2A", "navigation keys")
             precondition(key(0, "a") == "TEXT a" && key(0, "A", .shift) == "TEXT A" && key(49, " ") == "TEXT  ", "typing")
             precondition(key(4, "h", .control) == "HOME" && key(12, "q", .command) == nil && key(0, "é") == nil, "modifiers")
-            print("serial ok, key mapping ok")
+            precondition(remote.transact("LIST").reply.hasPrefix("OK "), "LIST")
+            precondition(Remote.devices(from: ["DEV aa:bb selected Living room TV", "# noise", "DEV cc:dd idle"])
+                == [Device(id: "aa:bb", state: "selected", name: "Living room TV"), Device(id: "cc:dd", state: "idle", name: "")], "device lines")
+            print("serial ok, key mapping ok, device list ok")
         } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
-            let renderer = ImageRenderer(content: RemoteView().environmentObject(Remote()))
+            let remote = Remote()
+            let list = remote.transact("LIST")
+            remote.devices = Remote.devices(from: list.detail)
+            remote.fault = list.reply.hasPrefix("OK ") ? nil : list.reply
+            remote.slots = remote.fault == nil ? list.reply.dropFirst(3).components(separatedBy: " devices").first ?? "" : ""
+            let renderer = ImageRenderer(content: ContentView().environmentObject(remote))
             renderer.scale = 2
             let png = renderer.nsImage?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
             try! png!.write(to: URL(fileURLWithPath: args[i + 1]))

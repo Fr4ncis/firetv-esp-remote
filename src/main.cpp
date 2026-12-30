@@ -4,14 +4,24 @@
 //   K <hex usage> [hold_ms]                   raw keyboard usage (page 0x07)
 //   C <hex usage> [hold_ms]                   raw consumer usage (page 0x0C)
 //   TEXT <text>                               type printable ASCII, US layout
-//   STATUS                                    connection, advertising and bond count
+//   STATUS                                    connection, advertising, pairing and selected device
 //   ADVERTISE                                 start advertising again (no-op while connected)
-//   UNPAIR                                    forget every bonded host
-// Each line is answered with "OK ..." or "ERR ...".
+//   REBOOT                                    restart the board; pairings are kept
+//
+// Several Fire TVs can stay paired; only the selected one may connect.
+//   LIST                                      one "DEV <address> <connected|selected|idle> <name>"
+//                                             line per paired Fire TV
+//   PAIR                                      accept one new Fire TV for 60 s and select it
+//   USE <address>                             switch to a paired Fire TV
+//   NAME <address> <name>                     rename a paired Fire TV
+//   FORGET <address>                          unpair one Fire TV
+//   UNPAIR                                    unpair them all
+// Each command ends with one "OK ..." or "ERR ..." line.
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
+#include <Preferences.h>
 
 // Identity copied from the genuine remote as the Fire TV reports it
 // (/proc/bus/input/devices: Bus=0005 Vendor=0171 Product=042f Version=007c).
@@ -44,9 +54,10 @@ struct Key {
   uint16_t usage;
 };
 
+// SELECT is keypad Enter: Fire OS's key layout for this remote model maps nothing else to it.
 static const Key KEYS[] = {
     {"UP", 'K', 0x52},     {"DOWN", 'K', 0x51},    {"LEFT", 'K', 0x50},
-    {"RIGHT", 'K', 0x4F},  {"SELECT", 'K', 0x28},  {"BACK", 'C', 0x224},
+    {"RIGHT", 'K', 0x4F},  {"SELECT", 'K', 0x58},  {"BACK", 'C', 0x224},
     {"HOME", 'C', 0x223},  {"MENU", 'C', 0x40},    {"PLAY", 'C', 0xCD},
     {"REW", 'C', 0xB4},    {"FF", 'C', 0xB3},      {"VOLUP", 'C', 0xE9},
     {"VOLDOWN", 'C', 0xEA}, {"MUTE", 'C', 0xE2},   {"POWER", 'C', 0x30},
@@ -54,15 +65,109 @@ static const Key KEYS[] = {
 
 static NimBLECharacteristic *keyboard;
 static NimBLECharacteristic *consumer;
-static volatile bool connected = false;
+static Preferences prefs;  // "target", plus a display name per paired address
+
+static const int MAX_DEVICES = MYNEWT_VAL(BLE_STORE_MAX_BONDS);
+static const uint32_t PAIRING_MS = 60000;
+
+static NimBLEAddress target;  // the selected Fire TV; null when none is
+static bool pairing = false;
+static uint32_t pairingEnds = 0;
+// Set by the Bluetooth callbacks, acted on in loop().
+static volatile bool connected = false;  // encrypted link to the selected Fire TV
+static volatile uint16_t connHandle = 0;
+static volatile bool needAdvertise = false;
+static volatile bool needName = false;
+static volatile uint32_t linkSince = 0;  // when the current link came up
+
+static String nameKey(const NimBLEAddress &a) {
+  String key = a.toString().c_str();
+  key.replace(":", "");
+  return key;
+}
+
+static void setTarget(const NimBLEAddress &a) {
+  target = a;
+  prefs.putString("target", a.isNull() ? "" : a.toString().c_str());
+}
+
+static bool findBond(const char *text, NimBLEAddress &out) {
+  for (int i = 0; text && i < NimBLEDevice::getNumBonds(); i++) {
+    NimBLEAddress a = NimBLEDevice::getBondedAddress(i);
+    if (!strcasecmp(a.toString().c_str(), text)) {
+      out = a;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Advertise to the selected Fire TV only (directed advertising), or to anyone while pairing. With
+// nothing selected the remote stays silent. Directed, not accept-list filtered: a Vega stick that
+// sees advertising it may not answer stops looking for its remote within a minute, until rebooted.
+static bool advertise() {
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->stop();
+  if (!pairing && target.isNull()) return false;
+  adv->setConnectableMode(pairing ? BLE_GAP_CONN_MODE_UND : BLE_GAP_CONN_MODE_DIR);
+  bool ok = adv->start(0, pairing ? nullptr : &target);
+  Serial.printf("# advertise pairing=%d ok=%d\n", pairing, ok);
+  return ok;
+}
+
+static void dropLinks() {
+  NimBLEServer *server = NimBLEDevice::getServer();
+  for (uint16_t handle : server->getPeerDevices()) server->disconnect(handle);
+}
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { connected = true; }
-  void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override {
+  void onConnect(NimBLEServer *server, NimBLEConnInfo &info) override {
+    NimBLEAddress peer = info.getIdAddress();
+    // Pairing admits only Fire TVs not yet paired; otherwise only the selected one gets in.
+    bool wanted = pairing ? !NimBLEDevice::isBonded(peer) : peer == target;
+    Serial.printf("# connect ota=%s/%d id=%s/%d wanted=%d\n", info.getAddress().toString().c_str(), info.getAddress().getType(), peer.toString().c_str(), peer.getType(), wanted);
+    linkSince = millis();
+    if (!wanted) server->disconnect(info);
+  }
+  void onAuthenticationComplete(NimBLEConnInfo &info) override {
+    Serial.printf("# auth enc=%d bonded=%d id=%s/%d\n", info.isEncrypted(), info.isBonded(), info.getIdAddress().toString().c_str(), info.getIdAddress().getType());
+    if (!info.isEncrypted()) {
+      NimBLEDevice::getServer()->disconnect(info);
+      return;
+    }
+    if (pairing && info.isBonded()) {
+      pairing = false;
+      setTarget(info.getIdAddress());
+    }
+    connHandle = info.getConnHandle();
+    connected = true;
+    needName = true;
+  }
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int reason) override {
+    Serial.printf("# disconnect reason=0x%x\n", reason);
     connected = false;
-    NimBLEDevice::startAdvertising();
+    needAdvertise = true;
   }
 };
+
+// Line breaks and other control characters would break the one-line-per-device protocol.
+static String cleanName(const char *raw) {
+  String name = raw;
+  for (size_t i = 0; i < name.length(); i++)
+    if ((uint8_t)name[i] < 0x20) name.setCharAt(i, ' ');
+  name.trim();
+  return name.substring(0, 32);
+}
+
+// A newly paired Fire TV is listed under its own Bluetooth name until the user renames it.
+static void learnName() {
+  String key = nameKey(target);
+  if (prefs.isKey(key.c_str())) return;
+  NimBLEClient *client = NimBLEDevice::getServer()->getClient(connHandle);
+  NimBLEAttValue value = client->getValue(NimBLEUUID((uint16_t)0x1800), NimBLEUUID((uint16_t)0x2A00));
+  String name = cleanName(std::string(value.c_str(), value.length()).c_str());
+  if (name.length()) prefs.putString(key.c_str(), name);
+}
 
 static void report(char page, uint16_t usage, uint8_t modifiers = 0) {
   if (page == 'K') {
@@ -104,10 +209,10 @@ static uint8_t usageFor(char c, bool &shift) {
 
 static const char *type(const char *text) {
   if (!text || !*text) return "ERR no text";
-  if (!connected) return "ERR not connected";
   bool shift;
   for (const char *c = text; *c; c++)
     if (!usageFor(*c, shift)) return "ERR unsupported character";
+  if (!connected) return "ERR not connected";
   for (const char *c = text; *c; c++) {
     uint8_t usage = usageFor(*c, shift);
     report('K', usage, shift ? 0x02 : 0);  // 0x02: left Shift
@@ -118,6 +223,17 @@ static const char *type(const char *text) {
   return "OK";
 }
 
+// Diagnostic: what nearby remotes advertise. Directed advertising aimed at another host is not
+// reported by the controller, so a remote that reconnects without showing up here uses that.
+class ScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice *d) override {
+    Serial.printf("# adv %s/%d type=%d rssi=%d name=%s data=", d->getAddress().toString().c_str(),
+                  d->getAddress().getType(), d->getAdvType(), d->getRSSI(), d->getName().c_str());
+    for (uint8_t b : d->getPayload()) Serial.printf("%02x", b);
+    Serial.println();
+  }
+};
+
 static void handle(char *line) {
   char *cmd = strtok(line, " \t\r");
   if (!cmd) return;
@@ -127,24 +243,120 @@ static void handle(char *line) {
     return;
   }
   char *a1 = strtok(nullptr, " \t\r");
-  char *a2 = strtok(nullptr, " \t\r");
+  char *a2 = strtok(nullptr, "\r");  // the rest of the line
+  NimBLEAddress addr;
 
   if (!strcmp(cmd, "STATUS")) {
-    Serial.printf("OK connected=%d advertising=%d bonds=%d name=%s\n", connected,
-                  NimBLEDevice::getAdvertising()->isAdvertising(), NimBLEDevice::getNumBonds(),
-                  DEVICE_NAME);
+    Serial.printf("OK connected=%d advertising=%d pairing=%d bonds=%d/%d target=%s name=%s\n", connected,
+                  NimBLEDevice::getAdvertising()->isAdvertising(), pairing, NimBLEDevice::getNumBonds(),
+                  MAX_DEVICES, target.isNull() ? "none" : target.toString().c_str(), DEVICE_NAME);
   } else if (!strcmp(cmd, "ADVERTISE")) {
-    if (connected) {
+    if (connected)
       Serial.println("OK already connected");
-    } else {
-      NimBLEDevice::stopAdvertising();
-      Serial.println(NimBLEDevice::startAdvertising() ? "OK advertising" : "ERR advertising failed");
+    else if (!pairing && target.isNull())
+      Serial.println("ERR no Fire TV selected");
+    else
+      Serial.println(advertise() ? "OK advertising" : "ERR advertising failed");
+  } else if (!strcmp(cmd, "PROBE")) {  // dump what the connected Fire TV exposes over GATT
+    if (!connected) {
+      Serial.println("ERR not connected");
+      return;
     }
+    NimBLEClient *client = NimBLEDevice::getServer()->getClient(connHandle);
+    int n = 0;
+    for (NimBLERemoteService *svc : client->getServices(true))
+      for (NimBLERemoteCharacteristic *chr : svc->getCharacteristics(true)) {
+        Serial.printf("GATT %s %s", svc->getUUID().toString().c_str(), chr->getUUID().toString().c_str());
+        if (chr->canRead()) {
+          NimBLEAttValue v = chr->readValue();
+          Serial.print(" =");
+          for (size_t i = 0; i < v.length(); i++) Serial.printf(" %02x", v.data()[i]);
+          Serial.print(" |");
+          for (size_t i = 0; i < v.length(); i++) Serial.print(isprint(v.data()[i]) ? (char)v.data()[i] : '.');
+        }
+        Serial.println();
+        n++;
+      }
+    Serial.printf("OK %d characteristics\n", n);
+  } else if (!strcmp(cmd, "LIST")) {
+    int n = NimBLEDevice::getNumBonds();
+    for (int i = 0; i < n; i++) {
+      NimBLEAddress a = NimBLEDevice::getBondedAddress(i);
+      const char *state = !(a == target) ? "idle" : connected ? "connected" : "selected";
+      Serial.printf("DEV %s %s %s\n", a.toString().c_str(), state,
+                    prefs.getString(nameKey(a).c_str(), "").c_str());
+    }
+    Serial.printf("OK %d of %d devices pairing=%d\n", n, MAX_DEVICES, pairing);
+  } else if (!strcmp(cmd, "PAIR")) {
+    if (NimBLEDevice::getNumBonds() >= MAX_DEVICES) {
+      // One more would silently evict the oldest pairing.
+      Serial.printf("ERR %d Fire TVs paired already, forget one first\n", MAX_DEVICES);
+      return;
+    }
+    pairing = true;
+    pairingEnds = millis() + PAIRING_MS;
+    dropLinks();
+    needAdvertise = true;
+    Serial.printf("OK pairing for %lu s\n", (unsigned long)(PAIRING_MS / 1000));
+  } else if (!strcmp(cmd, "USE")) {
+    if (!findBond(a1, addr)) {
+      Serial.println("ERR not a paired address");
+      return;
+    }
+    pairing = false;
+    bool wasLinked = connected && !(addr == target);
+    if (!(addr == target)) setTarget(addr);
+    needAdvertise = !connected;
+    Serial.println("OK");
+    if (wasLinked) {
+      // Restart so the old link dies by timeout: a Vega stick that receives a formal
+      // disconnect stops looking for its remote. The new target is already stored.
+      Serial.flush();
+      delay(50);
+      ESP.restart();
+    }
+  } else if (!strcmp(cmd, "REBOOT")) {
+    Serial.println("OK");
+    Serial.flush();
+    delay(50);
+    ESP.restart();
+  } else if (!strcmp(cmd, "SCAN")) {
+    static ScanCallbacks scanCallbacks;
+    NimBLEScan *scan = NimBLEDevice::getScan();
+    scan->setScanCallbacks(&scanCallbacks, false);
+    scan->setActiveScan(true);
+    scan->start(a1 ? atol(a1) * 1000 : 10000);
+    Serial.println("OK scanning");
+  } else if (!strcmp(cmd, "NAME")) {
+    String name = cleanName(a2 ? a2 : "");
+    if (!findBond(a1, addr))
+      Serial.println("ERR not a paired address");
+    else if (!name.length())
+      Serial.println("ERR no name");
+    else {
+      prefs.putString(nameKey(addr).c_str(), name);
+      Serial.println("OK");
+    }
+  } else if (!strcmp(cmd, "FORGET")) {
+    if (!findBond(a1, addr)) {
+      Serial.println("ERR not a paired address");
+      return;
+    }
+    if (addr == target) {
+      setTarget(NimBLEAddress());
+      dropLinks();
+      needAdvertise = true;  // which now stops advertising
+    }
+    NimBLEDevice::deleteBond(addr);
+    prefs.remove(nameKey(addr).c_str());
+    Serial.println("OK");
   } else if (!strcmp(cmd, "UNPAIR")) {
+    pairing = false;
+    prefs.clear();
+    setTarget(NimBLEAddress());
+    dropLinks();
     NimBLEDevice::deleteAllBonds();
-    for (uint16_t h : NimBLEDevice::getServer()->getPeerDevices())
-      NimBLEDevice::getServer()->disconnect(h);
-    NimBLEDevice::startAdvertising();
+    needAdvertise = true;
     Serial.println("OK");
   } else if ((!strcmp(cmd, "K") || !strcmp(cmd, "C")) && a1) {
     char *end;
@@ -185,13 +397,41 @@ void setup() {
   adv->setAppearance(0x0180);  // generic remote control
   adv->addServiceUUID(hid->getHidService()->getUUID());
   adv->setName(DEVICE_NAME);
+  // Fire OS admits a remote to "Add New Remote" by this field, not by name: Amazon's company id,
+  // then the product id high byte first (read from its libbluetooth, btif_dm_search_devices_evt).
+  adv->setManufacturerData(std::vector<uint8_t>{VENDOR_ID & 0xFF, VENDOR_ID >> 8, PRODUCT_ID >> 8, PRODUCT_ID & 0xFF});
   adv->enableScanResponse(true);
-  adv->start();
+
+  prefs.begin("remote");
+  NimBLEAddress saved;
+  if (findBond(prefs.getString("target", "").c_str(), saved))
+    target = saved;
+  else if (!prefs.isKey("target") && NimBLEDevice::getNumBonds())
+    setTarget(NimBLEDevice::getBondedAddress(0));  // paired by firmware that had no selection yet
+  advertise();
 }
 
 void loop() {
   static char line[256];
   static size_t len = 0;
+  if (pairing && (int32_t)(millis() - pairingEnds) > 0) {
+    pairing = false;
+    needAdvertise = !connected;
+  }
+  // A host that connects but never encrypts (it lost its side of the pairing, say) would hold the
+  // link, and with it advertising, hostage.
+  if (!connected && NimBLEDevice::getServer()->getConnectedCount() && millis() - linkSince > 10000) {
+    linkSince = millis();
+    dropLinks();
+  }
+  if (needAdvertise) {
+    needAdvertise = false;
+    advertise();
+  }
+  if (needName && connected) {
+    needName = false;
+    learnName();
+  }
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n') {
