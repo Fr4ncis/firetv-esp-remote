@@ -64,4 +64,4 @@ bucket, and the signing key `firetv-remote-release-key` in the Mac's Keychain.
 - Only one ESP32 at a time: the app uses the first USB serial device it finds.
 - To pair a Fire TV that is still in the list, forget it first.
 
-Not affiliated with Amazon. The app bundles [espflash](https://github.com/esp-rs/espflash) (MIT).
+[MIT licensed](LICENSE). Not affiliated with Amazon. The app bundles [espflash](https://github.com/esp-rs/espflash) (MIT).
